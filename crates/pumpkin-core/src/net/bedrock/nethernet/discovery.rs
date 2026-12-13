@@ -448,6 +448,18 @@ fn declared_discovery_length(length: usize) -> u16 {
     length.min(MAX_DECLARED_DISCOVERY_LENGTH) as u16
 }
 
+/// How a frame header states the frame's length.
+///
+/// Vanilla clients write the real length in the header of every packet they
+/// send, and drop a packet whose header states a different length. Only the
+/// header of the message frame nested inside a reliable packet is capped at
+/// `MAX_DECLARED_DISCOVERY_LENGTH`.
+#[derive(Clone, Copy)]
+enum DeclaredLength {
+    Exact,
+    Capped,
+}
+
 fn decode_message_body(body: &[u8]) -> Option<(u64, String)> {
     let recipient_id = u64::from_le_bytes(body.get(..8)?.try_into().ok()?);
     let declared_len = u32::from_le_bytes(body.get(8..12)?.try_into().ok()?) as usize;
@@ -636,7 +648,12 @@ pub(super) fn encode_reliable_message(
     data: &str,
 ) -> Result<Vec<u8>, Error> {
     let inner_body = encode_message_body(recipient_id, data)?;
-    let inner_frame = encode_frame(MESSAGE_PACKET, network_id, &inner_body);
+    let inner_frame = encode_frame(
+        MESSAGE_PACKET,
+        network_id,
+        &inner_body,
+        DeclaredLength::Capped,
+    );
 
     let mut body = Vec::with_capacity(24 + inner_frame.len());
     body.extend_from_slice(&recipient_id.to_le_bytes());
@@ -659,9 +676,18 @@ pub(super) fn encode_acknowledgement(
     encode_packet(ACKNOWLEDGEMENT_PACKET, network_id, &body)
 }
 
-fn encode_frame(packet_id: u16, network_id: u64, body: &[u8]) -> Vec<u8> {
+fn encode_frame(
+    packet_id: u16,
+    network_id: u64,
+    body: &[u8],
+    declared_length: DeclaredLength,
+) -> Vec<u8> {
     let total_len = size_of::<u16>() + HEADER_SIZE + body.len();
-    let declared_len = declared_discovery_length(total_len);
+    let declared_len = match declared_length {
+        // A discovery packet is one UDP datagram, so its length fits in a u16.
+        DeclaredLength::Exact => u16::try_from(total_len).unwrap_or(u16::MAX),
+        DeclaredLength::Capped => declared_discovery_length(total_len),
+    };
     let mut payload = Vec::with_capacity(total_len + 16);
     payload.extend_from_slice(&declared_len.to_le_bytes());
     payload.extend_from_slice(&packet_id.to_le_bytes());
@@ -674,7 +700,7 @@ fn encode_frame(packet_id: u16, network_id: u64, body: &[u8]) -> Vec<u8> {
 }
 
 fn encode_packet(packet_id: u16, network_id: u64, body: &[u8]) -> Result<Vec<u8>, Error> {
-    let mut payload = encode_frame(packet_id, network_id, body);
+    let mut payload = encode_frame(packet_id, network_id, body, DeclaredLength::Exact);
 
     let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(KEY.as_slice())
         .map_err(|_| Error::other("invalid NetherNet discovery key"))?;
@@ -854,7 +880,8 @@ mod tests {
 
     #[test]
     fn rejects_reliable_and_ack_without_reliable_flag() {
-        let mut ack_payload = encode_frame(ACKNOWLEDGEMENT_PACKET, 42, &[0; 24]);
+        let mut ack_payload =
+            encode_frame(ACKNOWLEDGEMENT_PACKET, 42, &[0; 24], DeclaredLength::Exact);
         ack_payload[12] = 0;
 
         let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(KEY.as_slice()).unwrap();
@@ -873,7 +900,7 @@ mod tests {
     #[test]
     fn rejects_reliable_with_mismatched_inner_routing() {
         let inner_body = encode_message_body(42, "Ping").unwrap();
-        let inner_frame = encode_frame(MESSAGE_PACKET, 100, &inner_body);
+        let inner_frame = encode_frame(MESSAGE_PACKET, 100, &inner_body, DeclaredLength::Capped);
         let mut body = Vec::with_capacity(24 + inner_frame.len());
         body.extend_from_slice(&42u64.to_le_bytes());
         body.extend_from_slice(&1u64.to_le_bytes());
@@ -883,10 +910,35 @@ mod tests {
         assert_eq!(decode_packet(&packet), None);
     }
 
+    fn decrypted_payload(packet: &[u8]) -> Vec<u8> {
+        let mut payload = packet[CHECKSUM_SIZE..].to_vec();
+        decrypt(&mut payload).unwrap();
+        let padding = usize::from(*payload.last().unwrap());
+        payload.truncate(payload.len() - padding);
+        payload
+    }
+
+    fn declared(frame: &[u8]) -> usize {
+        usize::from(u16::from_le_bytes(frame[..2].try_into().unwrap()))
+    }
+
     #[test]
-    fn large_reliable_message_caps_declared_length() {
-        let large_signal = "x".repeat(1400);
+    fn large_reliable_message_caps_only_the_inner_declared_length() {
+        // A WebRTC answer is longer than MAX_DECLARED_DISCOVERY_LENGTH.
+        let large_signal = "x".repeat(1800);
         let packet = encode_reliable_message(99, 42, 123, 1, &large_signal).unwrap();
+
+        // Like vanilla: the packet header states the real length, otherwise
+        // the client drops the packet and never acknowledges it.
+        let payload = decrypted_payload(&packet);
+        assert!(payload.len() > MAX_DECLARED_DISCOVERY_LENGTH);
+        assert_eq!(declared(&payload), payload.len());
+
+        // The nested message frame stays capped.
+        let inner = &payload[HEADER_SIZE + size_of::<u16>() + 24..];
+        assert!(inner.len() > MAX_DECLARED_DISCOVERY_LENGTH);
+        assert_eq!(declared(inner), MAX_DECLARED_DISCOVERY_LENGTH);
+
         assert_eq!(
             decode_packet(&packet),
             Some(Packet::Reliable {
